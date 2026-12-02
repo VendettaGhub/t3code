@@ -191,16 +191,19 @@ function environmentTranscriber(
         return { text, locale };
       }
       // The selected model can change while recording, so decide the language against the current one.
-      const status = await runSpeech(getEnvironmentSpeechStatus(prepared), signal, canSend).catch(
-        (error: unknown) => {
-          // A failed check must not cost the recording; the upload asks for "auto" as before.
-          if (signal.aborted || !canSend()) throw error;
-          return null;
-        },
-      );
+      // A slow or failed check must not hold up or cost the recording; it then uploads in "auto",
+      // and the transcript's own text decides how it joins the draft.
+      const status = await runSpeech(
+        getEnvironmentSpeechStatus(prepared).pipe(Effect.timeout("3 seconds")),
+        signal,
+        canSend,
+      ).catch((error: unknown) => {
+        if (signal.aborted || !canSend()) throw error;
+        return null;
+      });
       const request = status?.supported
         ? requestedLanguage(status)
-        : { speechLanguage: "auto", locale };
+        : { speechLanguage: "auto", locale: "auto" };
       const { text } = await runSpeech(
         transcribeEnvironmentPcm(
           prepared,

@@ -310,29 +310,42 @@ it.each<{ name: string; models: ModelStatus[]; speechLanguage: string; locale: s
   }
 });
 
-it("still uploads a finished recording in auto when the model check before it fails", async () => {
-  const unmount = appAtomRegistry.mount(voiceRouteAtom);
-  try {
-    chooseVoiceDestination(EnvironmentId.make("my-server"));
-    let checks = 0;
-    mocks.fetch.mockImplementation(async (url) =>
-      !String(url).endsWith("/api/voice/status")
-        ? Response.json({ text: "Hallo" })
-        : ++checks === 1
-          ? speechStatus(canary)
-          : new Response("Bad Gateway", { status: 502 }),
-    );
-    const options = { signal: new AbortController().signal };
-    const recording = await appAtomRegistry.get(voiceRouteAtom)!.transcriber!.prepare(options);
-    await expect(recording.transcribe("file:///voice.m4a", options)).resolves.toBe("Hallo");
-    const body = new Uint8Array(mocks.fetch.mock.lastCall![1]!.body as ArrayBuffer);
-    expect(decodeSpeechPcmRequest(body).options.speechLanguage).toBe("auto");
-  } finally {
-    unmount();
-    mocks.fetch.mockReset();
-    appAtomRegistry.reset();
-  }
-});
+it.each([
+  { name: "fails", check: async () => new Response("Bad Gateway", { status: 502 }) },
+  { name: "hangs", check: () => new Promise<Response>(() => {}) },
+])(
+  "still uploads a finished recording in auto when the model check before it $name",
+  async ({ check }) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const unmount = appAtomRegistry.mount(voiceRouteAtom);
+    try {
+      chooseVoiceDestination(EnvironmentId.make("my-server"));
+      let checks = 0;
+      mocks.fetch.mockImplementation(async (url) =>
+        !String(url).endsWith("/api/voice/status")
+          ? Response.json({ text: "Hallo" })
+          : ++checks === 1
+            ? speechStatus(canary)
+            : check(),
+      );
+      const options = { signal: new AbortController().signal };
+      const recording = await appAtomRegistry.get(voiceRouteAtom)!.transcriber!.prepare(options);
+      await recording.start?.("file:///voice.m4a", options);
+      expect(recording.locale).toBe("de");
+      const transcript = recording.transcribe("file:///voice.m4a", options);
+      await vi.advanceTimersByTimeAsync(3_000);
+      await expect(transcript).resolves.toBe("Hallo");
+      const body = new Uint8Array(mocks.fetch.mock.lastCall![1]!.body as ArrayBuffer);
+      expect(decodeSpeechPcmRequest(body).options.speechLanguage).toBe("auto");
+      expect(recording.locale).toBe("auto");
+    } finally {
+      vi.useRealTimers();
+      unmount();
+      mocks.fetch.mockReset();
+      appAtomRegistry.reset();
+    }
+  },
+);
 
 it("a late cloud key save cannot override a newer destination choice", () => {
   const host = EnvironmentId.make("my-server");
