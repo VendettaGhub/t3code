@@ -1,4 +1,5 @@
 import { EnvironmentId } from "@t3tools/contracts";
+import { decodeSpeechPcmRequest } from "@t3tools/shared/speech";
 import { Atom } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
 import { appAtomRegistry } from "../../state/atom-registry";
@@ -17,6 +18,11 @@ const mocks = vi.hoisted(() => ({
   markerWrite: vi.fn<(id: string) => void>(),
   probe: vi.fn(),
   fetch: vi.fn<typeof fetch>(),
+  deviceLocales: ["de-DE"],
+}));
+vi.mock("gt-react-native", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("gt-react-native")>()),
+  getNativeLocales: () => mocks.deviceLocales,
 }));
 vi.mock("expo", () => ({
   requireOptionalNativeModule: () => ({ decodeRecording: async () => new Uint8Array([0, 0]) }),
@@ -146,26 +152,14 @@ it("keeps local as the default and never reuses consent for an offline or resele
     );
     expect(mocks.fetch).not.toHaveBeenCalled();
     mocks.fetch
-      .mockResolvedValueOnce(
-        Response.json({
-          supported: true,
-          state: "ready",
-          modelId: "fixture",
-          model: "Fixture",
-          size: 1,
-          supportsStreaming: false,
-          supportsTranslation: false,
-          acceleration: "cpu",
-          modelUnloadTimeout: "never",
-          gpuDevices: [],
-          benchmarkTier: "cpu",
-        }),
-      )
+      .mockResolvedValueOnce(speechStatus({ languages: ["en"] }))
+      .mockResolvedValueOnce(speechStatus({ languages: ["en"] }))
       .mockResolvedValueOnce(Response.json({ text: "hello" }));
     const options = { signal: new AbortController().signal };
     const recording = await current!.prepare(options);
     await expect(recording.transcribe("file:///voice.m4a", options)).resolves.toBe("hello");
     expect(mocks.fetch.mock.calls.map(([url, init]) => [String(url), init?.redirect])).toEqual([
+      ["https://my-server.test/api/voice/status", "error"],
       ["https://my-server.test/api/voice/status", "error"],
       ["https://my-server.test/api/voice/transcribe", "error"],
     ]);
@@ -203,7 +197,7 @@ it("keeps local as the default and never reuses consent for an offline or resele
       code: "transcription-failed",
       message: expect.stringContaining("rejected this API key"),
     });
-    expect(mocks.fetch.mock.calls.slice(2).map(([url]) => new URL(String(url)).pathname)).toEqual([
+    expect(mocks.fetch.mock.calls.slice(3).map(([url]) => new URL(String(url)).pathname)).toEqual([
       "/api/voice/cloud/keys",
       "/api/voice/cloud/keys",
       "/api/voice/cloud/keys",
@@ -232,6 +226,110 @@ it("keeps local as the default and never reuses consent for an offline or resele
     await expect(current!.prepare(options)).rejects.toThrow("Your transcription choice changed.");
   } finally {
     unmount();
+    appAtomRegistry.reset();
+  }
+});
+
+type ModelStatus = { readonly detection?: boolean; readonly languages: string[] };
+const speechStatus = ({ detection, languages }: ModelStatus) =>
+  Response.json({
+    supported: true,
+    state: "ready",
+    modelId: "fixture",
+    model: "Fixture",
+    size: 1,
+    supportsStreaming: false,
+    supportsTranslation: false,
+    ...(detection === undefined ? {} : { supportsLanguageDetection: detection }),
+    languages,
+    acceleration: "cpu",
+    modelUnloadTimeout: "never",
+    gpuDevices: [],
+    benchmarkTier: "cpu",
+  });
+const canary = { detection: false, languages: ["en", "de"] };
+
+it.each<{ name: string; models: ModelStatus[]; speechLanguage: string; locale: string }>([
+  { name: "a model without detection", models: [canary], speechLanguage: "de", locale: "de" },
+  {
+    name: "a model with detection",
+    models: [{ detection: true, languages: ["en", "de"] }],
+    speechLanguage: "auto",
+    locale: "auto",
+  },
+  {
+    name: "a model that does not report detection",
+    models: [{ languages: ["en", "de"] }],
+    speechLanguage: "auto",
+    locale: "en",
+  },
+  {
+    name: "a model without the device language",
+    models: [{ detection: false, languages: ["en", "fr"] }],
+    speechLanguage: "auto",
+    locale: "en",
+  },
+  {
+    name: "a single-language model",
+    models: [{ detection: false, languages: ["de"] }],
+    speechLanguage: "auto",
+    locale: "de",
+  },
+  {
+    name: "a switch to a detecting model while recording",
+    models: [canary, { detection: true, languages: ["en", "de"] }],
+    speechLanguage: "auto",
+    locale: "auto",
+  },
+  {
+    name: "a switch away from a detecting model while recording",
+    models: [{ detection: true, languages: ["en", "de"] }, canary],
+    speechLanguage: "de",
+    locale: "de",
+  },
+])("asks $name for $speechLanguage", async ({ models, speechLanguage, locale }) => {
+  const unmount = appAtomRegistry.mount(voiceRouteAtom);
+  try {
+    chooseVoiceDestination(EnvironmentId.make("my-server"));
+    const statuses = [...models];
+    mocks.fetch.mockImplementation(async (url) =>
+      String(url).endsWith("/api/voice/status")
+        ? speechStatus(statuses.length > 1 ? statuses.shift()! : statuses[0]!)
+        : Response.json({ text: "Hallo" }),
+    );
+    const options = { signal: new AbortController().signal };
+    const recording = await appAtomRegistry.get(voiceRouteAtom)!.transcriber!.prepare(options);
+    await recording.transcribe("file:///voice.m4a", options);
+    const body = new Uint8Array(mocks.fetch.mock.lastCall![1]!.body as ArrayBuffer);
+    expect(decodeSpeechPcmRequest(body).options.speechLanguage).toBe(speechLanguage);
+    expect(recording.locale).toBe(locale);
+  } finally {
+    unmount();
+    mocks.fetch.mockReset();
+    appAtomRegistry.reset();
+  }
+});
+
+it("still uploads a finished recording in auto when the model check before it fails", async () => {
+  const unmount = appAtomRegistry.mount(voiceRouteAtom);
+  try {
+    chooseVoiceDestination(EnvironmentId.make("my-server"));
+    let checks = 0;
+    mocks.fetch.mockImplementation(async (url) =>
+      !String(url).endsWith("/api/voice/status")
+        ? Response.json({ text: "Hallo" })
+        : ++checks === 1
+          ? speechStatus(canary)
+          : new Response("Bad Gateway", { status: 502 }),
+    );
+    const options = { signal: new AbortController().signal };
+    const recording = await appAtomRegistry.get(voiceRouteAtom)!.transcriber!.prepare(options);
+    await expect(recording.transcribe("file:///voice.m4a", options)).resolves.toBe("Hallo");
+    const body = new Uint8Array(mocks.fetch.mock.lastCall![1]!.body as ArrayBuffer);
+    expect(decodeSpeechPcmRequest(body).options.speechLanguage).toBe("auto");
+  } finally {
+    unmount();
+    mocks.fetch.mockReset();
     appAtomRegistry.reset();
   }
 });

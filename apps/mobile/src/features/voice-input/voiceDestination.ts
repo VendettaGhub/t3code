@@ -1,4 +1,4 @@
-import { msg } from "gt-react-native";
+import { getNativeLocales, msg } from "gt-react-native";
 
 import { m } from "../../i18n/messages";
 import {
@@ -164,15 +164,7 @@ function environmentTranscriber(
             ),
           ),
         });
-      return status.languages
-        ? effectiveSpeechLanguage(
-            {
-              languages: status.languages,
-              supportsLanguageDetection: status.supportsLanguageDetection ?? false,
-            },
-            "auto",
-          )
-        : "auto";
+      return requestedLanguage(status).locale;
     },
     decode: (uri) => {
       if (!native?.decodeRecording)
@@ -182,29 +174,65 @@ function environmentTranscriber(
         });
       return native.decodeRecording(uri);
     },
-    upload: async (pcm, signal) =>
-      (
-        await runSpeech(
-          provider
-            ? transcribeCloudPcm(
-                prepared,
-                provider,
-                pcm,
-                DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
-                canSend,
-                model,
-              )
-            : transcribeEnvironmentPcm(
-                prepared,
-                pcm,
-                DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
-                canSend,
-              ),
+    upload: async (pcm, signal, locale) => {
+      if (provider) {
+        const { text } = await runSpeech(
+          transcribeCloudPcm(
+            prepared,
+            provider,
+            pcm,
+            DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+            canSend,
+            model,
+          ),
           signal,
           canSend,
-        )
-      ).text,
+        );
+        return { text, locale };
+      }
+      // The selected model can change while recording, so decide the language against the current one.
+      const status = await runSpeech(getEnvironmentSpeechStatus(prepared), signal, canSend).catch(
+        (error: unknown) => {
+          // A failed check must not cost the recording; the upload asks for "auto" as before.
+          if (signal.aborted || !canSend()) throw error;
+          return null;
+        },
+      );
+      const request = status?.supported
+        ? requestedLanguage(status)
+        : { speechLanguage: "auto", locale };
+      const { text } = await runSpeech(
+        transcribeEnvironmentPcm(
+          prepared,
+          pcm,
+          { ...DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS, speechLanguage: request.speechLanguage },
+          canSend,
+        ),
+        signal,
+        canSend,
+      );
+      return { text, locale: request.locale };
+    },
   });
+}
+
+// The phone has no language setting, and a multilingual model that can't detect the spoken
+// language falls back to English. Ask such a model for the first device language it supports.
+function requestedLanguage(status: {
+  readonly languages?: ReadonlyArray<string> | undefined;
+  readonly supportsLanguageDetection?: boolean | undefined;
+}) {
+  const { languages, supportsLanguageDetection } = status;
+  if (!languages) return { speechLanguage: "auto", locale: "auto" };
+  const speechLanguage =
+    (supportsLanguageDetection === false &&
+      languages.length > 1 &&
+      getNativeLocales()
+        .map((tag) => tag.toLowerCase().split(/[-_]/)[0]!)
+        .find((language) => languages.includes(language))) ||
+    "auto";
+  const model = { languages, supportsLanguageDetection: supportsLanguageDetection ?? false };
+  return { speechLanguage, locale: effectiveSpeechLanguage(model, speechLanguage) };
 }
 
 const speechAtom = <A, E>(
